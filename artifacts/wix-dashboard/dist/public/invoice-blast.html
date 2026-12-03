@@ -78,7 +78,7 @@
     <div class="card">
       <h2>2 · Recipients <span style="color:var(--mut);font-weight:400;font-size:.8rem">(one per line)</span></h2>
       <textarea id="recipients" placeholder="Mia Anderson,mia@example.com,99.00,Premium support&#10;John Doe,john@example.com&#10;jane@example.com&#10;Acme Corp,billing@acme.com,250,Annual license&#10;&#10;# lines starting with # are ignored&#10;# format: [name],email,[amount],[description]  — amount/description optional"></textarea>
-      <div class="hint">Format: <code>[name],email,[amount],[description]</code> — amount &amp; description optional (falls back to the global/random settings below). Lines starting with <code>#</code> are ignored.</div>
+      <div class="hint">Format: <code>[name],email,[amount],[productName]</code> — amount &amp; product name optional (falls back to the global/random pools below). Lines starting with <code>#</code> are ignored.</div>
     </div>
 
     <div class="card">
@@ -107,7 +107,7 @@
           <div class="note">Each recipient line must include its own amount (2nd-or-later numeric field). No global amount used.</div>
         </div>
       </div>
-      <div class="row r2" style="margin-bottom:12px">
+      <div class="row r3" style="margin-bottom:12px">
         <div>
           <label>Currency</label>
           <select id="currency">
@@ -118,10 +118,29 @@
           <label>Due in (days)</label>
           <input id="dueDays" type="number" value="30" min="0">
         </div>
+        <div>
+          <label>Quantity</label>
+          <input id="quantity" type="number" value="1" min="1" step="1">
+        </div>
       </div>
-      <label>Description pool <span style="color:var(--mut);font-weight:400">(one per line — a random one is picked per recipient unless the line has its own)</span></label>
+      <div class="row r2" style="margin-bottom:12px">
+        <div>
+          <label>Invoice title <span style="color:var(--mut);font-weight:400">(optional — shown at top of the invoice)</span></label>
+          <input id="title" placeholder="Invoice for {name} #{n}">
+        </div>
+        <div>
+          <label>Reference # prefix</label>
+          <input id="referencePrefix" placeholder="INV-" value="INV-">
+        </div>
+      </div>
+      <label>Line-item name (product) pool <span style="color:var(--mut);font-weight:400">(one per line — random pick per recipient unless the recipient line has its own)</span></label>
       <textarea id="descriptions" placeholder="Consulting services #{n}&#10;Design work for {name} #{n}&#10;Support package #{n}&#10;Subscription renewal #{n}&#10;&#10;# placeholders: {name} {email} {amount} {n}&#10;# if only one line, it's used for all" style="min-height:90px"></textarea>
-      <div class="hint">Placeholders: <code>{name}</code> <code>{email}</code> <code>{amount}</code> <code>{n}</code> (recipient index). A random line is picked per recipient.</div>
+      <div class="hint">Becomes the line-item <code>name</code>. Placeholders: <code>{name}</code> <code>{email}</code> <code>{amount}</code> <code>{n}</code>.</div>
+      <label style="margin-top:10px">Line-item description pool <span style="color:var(--mut);font-weight:400">(optional — appears under each item; random pick per recipient)</span></label>
+      <textarea id="itemDescriptions" placeholder="Monthly retainer — 10 hours of dedicated work&#10;Annual license, 1 seat, expires in 12 months&#10;&#10;# same placeholders as above" style="min-height:70px"></textarea>
+      <label style="margin-top:10px">Invoice notes pool <span style="color:var(--mut);font-weight:400">(optional — appears at the bottom of the invoice; random pick per recipient)</span></label>
+      <textarea id="notesPool" placeholder="Thank you for your business!&#10;Payment due soon — questions? reply to this email.&#10;&#10;# same placeholders as above" style="min-height:70px"></textarea>
+      <div class="hint">All three pools support <code>{name}</code> <code>{email}</code> <code>{amount}</code> <code>{n}</code>. A random line is picked per recipient. Notes &amp; title are applied per-invoice; if Wix rejects them on your account the invoice is still sent and the row is flagged <em>dropped</em>.</div>
     </div>
 
     <div class="card">
@@ -141,7 +160,7 @@
       <div id="results" class="hide">
         <div class="summary" id="summary"></div>
         <div class="scroll"><table id="tbl"><thead><tr>
-          <th>#</th><th>Email</th><th>Amount</th><th>Description</th><th>Status</th><th>Invoice</th><th>Attempts</th><th>ms</th><th>Error</th>
+          <th>#</th><th>Email</th><th>Amount</th><th>Product</th><th>Item desc</th><th>Notes</th><th>Status</th><th>Invoice #</th><th>ms</th><th>Error</th>
         </tr></thead><tbody id="tbody"></tbody></table></div>
       </div>
     </div>
@@ -226,16 +245,22 @@ async function runBlast(){
   const valid = recs.filter(r=>!r.invalid);
   if(!valid.length){ status.innerHTML='<span style="color:var(--bad)">Add at least one recipient (one email per line).</span>'; return; }
   const mode = amtMode();
+  const pool = id => $(id).value.split(/\n/).map(s=>s.trim()).filter(s=>s && !s.startsWith('#'));
   const body = {
     apiKeyId: kid, siteId: sid,
     currency: $('currency').value,
     dueDays: Number($('dueDays').value)||30,
+    quantity: Number($('quantity').value)||1,
+    title: $('title').value.trim() || undefined,
+    referencePrefix: $('referencePrefix').value.trim() || 'INV-',
     concurrency: Math.max(1,Math.min(10,Number($('concurrency').value)||3)),
     jitterMs: Number($('jitterMs').value)||0,
     retryCount: Number($('retryCount').value)||2,
     randomizeIssueDays: Number($('randomizeIssueDays').value)||0,
     recipients: valid.map(r=>({email:r.email, firstName:r.firstName, lastName:r.lastName, amount:r.amount, description:r.description})),
-    descriptions: $('descriptions').value.split(/\n/).map(s=>s.trim()).filter(s=>s && !s.startsWith('#')),
+    descriptions: pool('descriptions'),
+    itemDescriptions: pool('itemDescriptions'),
+    notesPool: pool('notesPool'),
   };
   if(mode==='fixed') body.amount = Number($('amount').value);
   else if(mode==='range'){ body.amountMin=Number($('amountMin').value); body.amountMax=Number($('amountMax').value); }
@@ -268,16 +293,18 @@ function renderResults(d, parsed){
   const tbody=$('tbody');
   tbody.innerHTML='';
   const invalid = parsed.filter(r=>r.invalid);
+  const cell = v => { const s = v==null?'':String(v); return `<td title="${s.replace(/"/g,'&quot;')}">${s.slice(0,30)}</td>`; };
   results.sort((a,b)=>a.n-b.n).forEach(r=>{
     const tr=document.createElement('tr');
     const tag = r.emailSent ? '<span class="tag ok">SENT</span>' : (r.ok?'<span class="tag warn">CREATED no email</span>':'<span class="tag bad">FAILED</span>');
-    const att = (r.contactAttempts||'-')+'/'+(r.createAttempts||'-')+'/'+(r.sendAttempts||'-');
-    tr.innerHTML=`<td>${r.n+1}</td><td>${r.email||''}</td><td>${r.amount!=null?('$'+r.amount):''}</td><td>${(r.description||'').slice(0,40)}</td><td>${tag}</td><td>${(r.invoiceId||'').slice(0,8)}</td><td title="contact/create/send">${att}</td><td>${r.ms||''}</td><td class="err">${r.error||''}</td>`;
+    const dropped = r.customizationDropped ? ` <span class="tag warn" title="Wix rejected: ${((r.droppedFields||[]).join(', '))} — invoice sent without them">dropped</span>` : '';
+    const ref = (r.referenceNumber||r.invoiceNumber||'');
+    tr.innerHTML=`<td>${r.n+1}</td><td>${r.email||''}</td><td>${r.amount!=null?('$'+r.amount):''}</td>${cell(r.description)}${cell(r.itemDescription)}${cell(r.notes)}<td>${tag}${dropped}</td><td title="${ref.replace(/"/g,'&quot;')}">${ref.slice(0,14)}</td><td>${r.ms||''}</td><td class="err">${r.error||''}</td>`;
     tbody.appendChild(tr);
   });
   invalid.forEach((r,i)=>{
     const tr=document.createElement('tr');
-    tr.innerHTML=`<td>—</td><td colspan="8" class="err">Invalid line: "${r.raw}" (${r.reason})</td>`;
+    tr.innerHTML=`<td>—</td><td colspan="9" class="err">Invalid line: "${r.raw}" (${r.reason})</td>`;
     tbody.appendChild(tr);
   });
 }

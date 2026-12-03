@@ -147833,7 +147833,6 @@ async function fulfillOrder(headers, orderId) {
   return r.ok;
 }
 async function createInvoice(headers, args) {
-  const invoiceNumber = `INV-${Date.now().toString().slice(-6)}${Math.floor(Math.random()*900+100)}`;
   const currency = args.currency || "USD";
   const contactId = args.contactId || await createOrFindContact(headers, {
     firstName: args.customerFirstName,
@@ -147847,23 +147846,67 @@ async function createInvoice(headers, args) {
     customItem: {
       name: item.name || args.title || "Invoice",
       ...item.description ? { description: item.description } : {},
-      quantity: String(item.quantity),
+      quantity: String(item.quantity ?? 1),
       price: typeof item.price === "number" ? item.price.toFixed(2) : String(item.price)
     }
   }));
-  const issueDate = new Date().toISOString();
-  const dueDate = args.dueDate ? new Date(args.dueDate).toISOString() : new Date(Date.now() + 30 * 86400000).toISOString();
-  const r = await wixFetch("POST", "/invoices/v4/invoices", headers, {
+  // Wix Invoices v4 has NO per-invoice `notes` field on most accounts (verified live: a
+  // top-level `notes` is silently dropped on create — the invoice returns 200 but notes
+  // come back undefined). To make notes actually appear on the invoice, append them to the
+  // last line item's description.
+  if (args.notes && lineItems.length) {
+    const last = lineItems[lineItems.length - 1].customItem;
+    last.description = last.description
+      ? `${last.description}\n\nNotes: ${args.notes}`
+      : `Notes: ${args.notes}`;
+  }
+  // issueDate: honor an explicit issueMs/issueDate override so the blast can randomize
+  // the issue date (previously this was hardcoded to `new Date()`, which silently broke
+  // the "randomize issue date (days back)" option). Default to now.
+  const issueDate = args.issueMs != null ? new Date(args.issueMs).toISOString() : args.issueDate ? new Date(args.issueDate).toISOString() : new Date().toISOString();
+  // dueDate: honor an explicit dueDate; otherwise issueDate + dueDays (default 30).
+  const dueBase = args.issueMs != null ? args.issueMs : Date.now();
+  const dueDate = args.dueDate ? new Date(args.dueDate).toISOString() : new Date(dueBase + (args.dueDays != null ? args.dueDays : 30) * 86400000).toISOString();
+  const referenceNumber = args.referenceNumber || `INV-${Date.now().toString().slice(-6)}${Math.floor(Math.random()*900+100)}`;
+  // "Extra" top-level customization fields. `title` is a real Wix Invoices v4 field
+  // (verified: it persists). `metadata` is best-effort. `notes` is NOT sent top-level —
+  // Wix v4 silently drops it, so notes are appended to the line-item description instead.
+  const extra = {};
+  if (args.title) extra.title = args.title;
+  if (args.metadata && typeof args.metadata === "object" && Object.keys(args.metadata).length)
+    extra.metadata = args.metadata;
+  const buildBody = (withExtra) => ({
     invoice: {
       status: "DRAFT",
       currency,
-      reference: { referenceType: "STANDALONE", standaloneReference: { number: invoiceNumber } },
+      reference: { referenceType: "STANDALONE", standaloneReference: { number: referenceNumber } },
       issueDate,
       dueDate,
       customerInfo: { contactId },
-      lineItems
+      lineItems,
+      ...(withExtra ? extra : {})
     }
   });
+  let r = await wixFetch("POST", "/invoices/v4/invoices", headers, buildBody(true));
+  let customizationDropped = false;
+  const droppedFields = [];
+  if (!r.ok && Object.keys(extra).length) {
+    // A first failure is usually transient (proxy/network), NOT a field rejection —
+    // wixFetch already retried 3x internally, but retry once more WITH the extras (fresh
+    // proxy rotation) before falling back to a field-degrade retry WITHOUT them. This
+    // stops `title` being falsely stripped when a proxy blips mid-blast.
+    const rRetry = await wixFetch("POST", "/invoices/v4/invoices", headers, buildBody(true));
+    if (rRetry.ok) {
+      r = rRetry;
+    } else {
+      const rNoExtra = await wixFetch("POST", "/invoices/v4/invoices", headers, buildBody(false));
+      if (rNoExtra.ok) {
+        r = rNoExtra;
+        customizationDropped = true;
+        droppedFields.push(...Object.keys(extra));
+      }
+    }
+  }
   if (!r.ok)
     throw new Error(`Create invoice failed: ${r.error || r.raw.slice(0, 300)}`);
   const inv = r.data?.invoice;
@@ -147872,10 +147915,14 @@ async function createInvoice(headers, args) {
   const p = await wixFetch("POST", `/invoices/v4/invoices/${inv.id}/publish`, headers, {});
   if (!p.ok && !/not applicable for action: PUBLISH/i.test(p.error || ""))
     logger.warn({ invoiceId: inv.id, status: p.status, error: p.error }, "publishInvoice non-fatal");
+  const resolvedNumber = inv?.reference?.standaloneReference?.number || inv?.number || referenceNumber;
   return {
     invoiceId: inv.id,
-    invoiceNumber,
-    viewUrl: inv.url || inv.shareUrl || inv.viewUrl || ""
+    invoiceNumber: resolvedNumber,
+    referenceNumber: resolvedNumber,
+    viewUrl: inv.url || inv.shareUrl || inv.viewUrl || "",
+    customizationDropped,
+    droppedFields
   };
 }
 async function sendInvoiceEmail(headers, invoiceId, recipient, preContactId) {
@@ -150580,7 +150627,9 @@ router7.post("/invoices/blast", async (req, res) => {
     apiKeyId, siteId, recipients = [],
     currency = "USD", amount, amountMin, amountMax,
     description, descriptions = [], dueDays = 30,
-    concurrency = 3, jitterMs = 400, retryCount = 2, randomizeIssueDays = 0
+    concurrency = 3, jitterMs = 400, retryCount = 2, randomizeIssueDays = 0,
+    title, itemDescription, itemDescriptions = [], notes, notesPool = [],
+    quantity = 1, referencePrefix = "INV-", metadata
   } = req.body || {};
   if (!apiKeyId || !siteId || !Array.isArray(recipients) || !recipients.length) {
     res.status(400).json({ success: false, message: "apiKeyId, siteId and a non-empty recipients[] are required" });
@@ -150589,9 +150638,15 @@ router7.post("/invoices/blast", async (req, res) => {
   const [key] = await db.select().from(apiKeysTable).where(eq(apiKeysTable.id, parseInt(apiKeyId)));
   if (!key) { res.status(404).json({ success: false, message: "API key not found" }); return; }
   const headers = { apiKey: key.apiKey, accountId: key.accountId, siteId };
-  const pool = descriptions && descriptions.length ? descriptions : (description ? [description] : ["Invoice"]);
+  // line-item NAME pool (back-compat: the old UI's `descriptions`/`description`).
+  const namePool = descriptions && descriptions.length ? descriptions : (description ? [description] : ["Invoice"]);
+  // line-item DESCRIPTION pool (customItem.description — a separate field from the name).
+  const descPool = itemDescriptions && itemDescriptions.length ? itemDescriptions : (itemDescription ? [itemDescription] : []);
+  // invoice NOTES pool (top-level invoice `notes` — random pick per recipient).
+  const notesArr = notesPool && notesPool.length ? notesPool : (notes ? [notes] : []);
   const randAmt = () => parseFloat((Math.random() * (Number(amountMax) - Number(amountMin)) + Number(amountMin)).toFixed(2));
   const fill = (tpl, ctx) => tpl.replace(/\{(\w+)\}/g, (_, kk) => ctx[kk] != null ? String(ctx[kk]) : "");
+  const pickRandom = (arr) => arr[Math.floor(Math.random() * arr.length)];
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let seq = 0;
   const total = recipients.length;
@@ -150605,9 +150660,14 @@ router7.post("/invoices/blast", async (req, res) => {
       const firstName = rcpt.firstName || "Customer";
       const lastName = rcpt.lastName || String(n + 1);
       const amt = rcpt.amount != null ? Number(rcpt.amount) : (amount != null ? Number(amount) : (amountMin != null && amountMax != null ? randAmt() : null));
-      const desc = fill(rcpt.description || pool[Math.floor(Math.random() * pool.length)], { name: firstName, email, amount: amt, n: n + 1 });
+      const ctxTpl = { name: firstName, email, amount: amt, n: n + 1 };
+      const itemName = fill(rcpt.description || pickRandom(namePool), ctxTpl);
+      const itemDesc = rcpt.itemDescription != null ? fill(rcpt.itemDescription, ctxTpl) : (descPool.length ? fill(pickRandom(descPool), ctxTpl) : void 0);
+      const invNotes = rcpt.notes != null ? fill(rcpt.notes, ctxTpl) : (notesArr.length ? fill(pickRandom(notesArr), ctxTpl) : void 0);
+      const invTitle = title ? fill(title, ctxTpl) : void 0;
+      const qty = rcpt.quantity != null ? Number(rcpt.quantity) : Number(quantity) || 1;
       const startedAt = Date.now();
-      const res_item = { n, email, name: `${firstName} ${lastName}`.trim(), amount: amt, description: desc, ok: false };
+      const res_item = { n, email, name: `${firstName} ${lastName}`.trim(), amount: amt, description: itemName, itemDescription: itemDesc, notes: invNotes, title: invTitle, quantity: qty, ok: false };
       if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) {
         res_item.error = "invalid email";
         res_item.ms = Date.now() - startedAt;
@@ -150625,8 +150685,11 @@ router7.post("/invoices/blast", async (req, res) => {
           if (ca <= retryCount) await sleep(1200 * ca + Math.floor(Math.random() * 800));
         }
         if (!contactId) throw new Error("could not resolve Wix contact: " + contactErr);
+        // randomize issue date: this now actually flows into the Wix invoice (createInvoice
+        // honors issueMs). dueDate is derived inside createInvoice from dueDays + issueMs,
+        // so the randomized issue date also shifts the due date consistently.
         const issueMs = randomizeIssueDays ? Date.now() - Math.floor(Math.random() * randomizeIssueDays) * 86400000 : Date.now();
-        const due = new Date(issueMs + Number(dueDays) * 86400000).toISOString();
+        const refNum = (referencePrefix || "INV-") + Date.now().toString().slice(-6) + Math.floor(Math.random() * 900 + 100);
         let created = null;
         let lastErr;
         for (let attempt = 1; attempt <= (retryCount + 1); attempt++) {
@@ -150637,8 +150700,13 @@ router7.post("/invoices/blast", async (req, res) => {
               customerLastName: lastName,
               customerEmail: email,
               currency,
-              lineItems: [{ name: desc, quantity: 1, price: Number(amt) }],
-              dueDate: due
+              title: invTitle,
+              notes: invNotes,
+              metadata,
+              lineItems: [{ name: itemName, description: itemDesc, quantity: qty, price: Number(amt) }],
+              issueMs,
+              dueDays: Number(dueDays),
+              referenceNumber: refNum
             });
             res_item.createAttempts = attempt;
             break;
@@ -150650,7 +150718,10 @@ router7.post("/invoices/blast", async (req, res) => {
         if (!created) throw lastErr;
         res_item.invoiceId = created.invoiceId;
         res_item.invoiceNumber = created.invoiceNumber;
+        res_item.referenceNumber = created.referenceNumber || created.invoiceNumber;
         res_item.viewUrl = created.viewUrl;
+        res_item.customizationDropped = !!created.customizationDropped;
+        res_item.droppedFields = created.droppedFields || [];
         let emailSent = false;
         let sendErr = null;
         for (let sa = 1; sa <= (retryCount + 1); sa++) {

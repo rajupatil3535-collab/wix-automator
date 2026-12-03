@@ -21,7 +21,7 @@ services:
     plan: free            # bump to 'starter' to enable a persistent Disk (see below)
     region: oregon        # change if you prefer
     branch: main
-    buildCommand: npm install
+    buildCommand: 'true'  # no-op: use the committed node_modules (don't rebuild natives)
     startCommand: bash start-render.sh
     healthCheckPath: /login.html
     autoDeploy: true
