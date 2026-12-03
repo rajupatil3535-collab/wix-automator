@@ -136,11 +136,20 @@
       <label>Line-item name (product) pool <span style="color:var(--mut);font-weight:400">(one per line — random pick per recipient unless the recipient line has its own)</span></label>
       <textarea id="descriptions" placeholder="Consulting services #{n}&#10;Design work for {name} #{n}&#10;Support package #{n}&#10;Subscription renewal #{n}&#10;&#10;# placeholders: {name} {email} {amount} {n}&#10;# if only one line, it's used for all" style="min-height:90px"></textarea>
       <div class="hint">Becomes the line-item <code>name</code>. Placeholders: <code>{name}</code> <code>{email}</code> <code>{amount}</code> <code>{n}</code>.</div>
-      <label style="margin-top:10px">Line-item description pool <span style="color:var(--mut);font-weight:400">(optional — appears under each item; random pick per recipient)</span></label>
-      <textarea id="itemDescriptions" placeholder="Monthly retainer — 10 hours of dedicated work&#10;Annual license, 1 seat, expires in 12 months&#10;&#10;# same placeholders as above" style="min-height:70px"></textarea>
       <label style="margin-top:10px">Invoice notes pool <span style="color:var(--mut);font-weight:400">(optional — appears at the bottom of the invoice; random pick per recipient)</span></label>
       <textarea id="notesPool" placeholder="Thank you for your business!&#10;Payment due soon — questions? reply to this email.&#10;&#10;# same placeholders as above" style="min-height:70px"></textarea>
-      <div class="hint">All three pools support <code>{name}</code> <code>{email}</code> <code>{amount}</code> <code>{n}</code>. A random line is picked per recipient. Notes &amp; title are applied per-invoice; if Wix rejects them on your account the invoice is still sent and the row is flagged <em>dropped</em>.</div>
+      <div class="hint">Notes + title are applied per-invoice; if Wix rejects them on your account the invoice is still sent and the row is flagged <em>dropped</em>.</div>
+      <div class="row r2" style="margin-top:14px">
+        <div>
+          <label>Sender name pool <span style="color:var(--mut);font-weight:400">(optional — appears in the email as "New invoice from &lt;name&gt;"; random pick per recipient)</span></label>
+          <textarea id="senderNames" placeholder="Acme Billing&#10;Globex Payments #{n}&#10;Initech Finance for {name}&#10;&#10;# placeholders: {name} {email} {amount} {n}&#10;# leave empty to use the Wix site default" style="min-height:80px;font-size:.82rem"></textarea>
+        </div>
+        <div>
+          <label>Sender (contact) email pool <span style="color:var(--mut);font-weight:400">(optional — appears in the email as "contact &lt;email&gt;"; random pick per recipient)</span></label>
+          <textarea id="senderEmails" placeholder="billing@acme.example&#10;accounts@globex.example&#10;support@{name}.example&#10;&#10;# placeholders: {name} {email} {amount} {n}&#10;# leave empty to use the Wix site default" style="min-height:80px;font-size:.82rem"></textarea>
+        </div>
+      </div>
+      <div class="hint">Both pools support <code>{name}</code> <code>{email}</code> <code>{amount}</code> <code>{n}</code>. A random line is picked per recipient. Empty = use the Wix site's default business profile.</div>
     </div>
 
     <div class="card">
@@ -160,7 +169,7 @@
       <div id="results" class="hide">
         <div class="summary" id="summary"></div>
         <div class="scroll"><table id="tbl"><thead><tr>
-          <th>#</th><th>Email</th><th>Amount</th><th>Product</th><th>Item desc</th><th>Notes</th><th>Status</th><th>Invoice #</th><th>ms</th><th>Error</th>
+          <th>#</th><th>Email</th><th>Amount</th><th>Product</th><th>Sender</th><th>Notes</th><th>Status</th><th>Invoice #</th><th>ms</th><th>Error</th>
         </tr></thead><tbody id="tbody"></tbody></table></div>
       </div>
     </div>
@@ -259,8 +268,9 @@ async function runBlast(){
     randomizeIssueDays: Number($('randomizeIssueDays').value)||0,
     recipients: valid.map(r=>({email:r.email, firstName:r.firstName, lastName:r.lastName, amount:r.amount, description:r.description})),
     descriptions: pool('descriptions'),
-    itemDescriptions: pool('itemDescriptions'),
     notesPool: pool('notesPool'),
+    senderNames: pool('senderNames'),
+    senderEmails: pool('senderEmails'),
   };
   if(mode==='fixed') body.amount = Number($('amount').value);
   else if(mode==='range'){ body.amountMin=Number($('amountMin').value); body.amountMax=Number($('amountMax').value); }
@@ -299,7 +309,8 @@ function renderResults(d, parsed){
     const tag = r.emailSent ? '<span class="tag ok">SENT</span>' : (r.ok?'<span class="tag warn">CREATED no email</span>':'<span class="tag bad">FAILED</span>');
     const dropped = r.customizationDropped ? ` <span class="tag warn" title="Wix rejected: ${((r.droppedFields||[]).join(', '))} — invoice sent without them">dropped</span>` : '';
     const ref = (r.referenceNumber||r.invoiceNumber||'');
-    tr.innerHTML=`<td>${r.n+1}</td><td>${r.email||''}</td><td>${r.amount!=null?('$'+r.amount):''}</td>${cell(r.description)}${cell(r.itemDescription)}${cell(r.notes)}<td>${tag}${dropped}</td><td title="${ref.replace(/"/g,'&quot;')}">${ref.slice(0,14)}</td><td>${r.ms||''}</td><td class="err">${r.error||''}</td>`;
+    const sender = r.senderName ? `${r.senderName}${r.senderEmail?` &lt;${r.senderEmail}&gt;`:''}` : (r.senderEmail||'');
+    tr.innerHTML=`<td>${r.n+1}</td><td>${r.email||''}</td><td>${r.amount!=null?('$'+r.amount):''}</td>${cell(r.description)}${cell(sender)}${cell(r.notes)}<td>${tag}${dropped}</td><td title="${ref.replace(/"/g,'&quot;')}">${ref.slice(0,14)}</td><td>${r.ms||''}</td><td class="err">${r.error||''}</td>`;
     tbody.appendChild(tr);
   });
   invalid.forEach((r,i)=>{
